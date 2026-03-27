@@ -3,14 +3,14 @@ import React, { useState, useCallback, useRef, useEffect } from 'react';
 import Header from './components/Header';
 import InputSection from './components/InputSection';
 import ResultTable from './components/ResultTable';
-import { GeneratedAsset, GenerationStep, ScriptScene, CostBreakdown } from './types';
-import { generateScript, findTrendingTopics, generateAudioForScene, generateMotionPrompt } from './services/geminiService';
+import { GeneratedAsset, GenerationStep, ScriptScene, CostBreakdown, ReferenceImages, DEFAULT_REFERENCE_IMAGES } from './types';
+import { generateScript, generateScriptChunked, findTrendingTopics, generateAudioForScene, generateMotionPrompt } from './services/geminiService';
 import { generateImage, getSelectedImageModel } from './services/imageService';
 import { generateAudioWithElevenLabs } from './services/elevenLabsService';
 import { generateVideo, VideoGenerationResult } from './services/videoService';
 import { downloadSrtFromRecorded } from './services/srtService';
-import { generateVideoFromImage, getFalApiKey } from './services/falService';
-import { saveProject, getSavedProjects, deleteProject } from './services/projectService';
+import { generateHiggsfieldVideo, getHiggsfieldApiKey } from './services/higgsfieldService';
+import { saveProject, getSavedProjects, deleteProject, migrateFromLocalStorage } from './services/projectService';
 import { SavedProject } from './types';
 import { CONFIG, PRICING, formatKRW } from './config';
 import ProjectGallery from './components/ProjectGallery';
@@ -26,7 +26,8 @@ const App: React.FC = () => {
   const [generatedData, setGeneratedData] = useState<GeneratedAsset[]>([]);
   const [progressMessage, setProgressMessage] = useState('');
   const [isVideoGenerating, setIsVideoGenerating] = useState(false);
-  const [currentReferenceImages, setCurrentReferenceImages] = useState<string[]>([]);
+  // 참조 이미지 상태 (강도 포함)
+  const [currentReferenceImages, setCurrentReferenceImages] = useState<ReferenceImages>(DEFAULT_REFERENCE_IMAGES);
   const [needsKey, setNeedsKey] = useState(false);
   const [animatingIndices, setAnimatingIndices] = useState<Set<number>>(new Set());
 
@@ -58,14 +59,19 @@ const App: React.FC = () => {
 
   useEffect(() => {
     checkApiKeyStatus();
-    // 저장된 프로젝트 로드
-    setSavedProjects(getSavedProjects());
+    // localStorage → IndexedDB 마이그레이션 및 프로젝트 로드
+    (async () => {
+      await migrateFromLocalStorage(); // 기존 데이터 이전
+      const projects = await getSavedProjects();
+      setSavedProjects(projects);
+    })();
     return () => { isAbortedRef.current = true; };
   }, [checkApiKeyStatus]);
 
   // 프로젝트 목록 새로고침
-  const refreshProjects = useCallback(() => {
-    setSavedProjects(getSavedProjects());
+  const refreshProjects = useCallback(async () => {
+    const projects = await getSavedProjects();
+    setSavedProjects(projects);
   }, []);
 
   const handleOpenKeySelector = async () => {
@@ -117,7 +123,7 @@ const App: React.FC = () => {
 
   const handleGenerate = useCallback(async (
     topic: string,
-    refImgs: string[],
+    refImgs: ReferenceImages,
     sourceText: string | null
   ) => {
     if (isProcessingRef.current) return;
@@ -139,6 +145,10 @@ const App: React.FC = () => {
       setCurrentTopic(topic); // 저장용 토픽 기록
       resetCost(); // 비용 초기화
 
+      // 참조 이미지 존재 여부 계산
+      const hasRefImages = (refImgs.character?.length || 0) + (refImgs.style?.length || 0) > 0;
+      console.log(`[App] 참조 이미지 - 캐릭터: ${refImgs.character?.length || 0}개, 스타일: ${refImgs.style?.length || 0}개`);
+
       let targetTopic = topic;
 
       if (topic === "Manual Script Input" && sourceText) {
@@ -155,7 +165,27 @@ const App: React.FC = () => {
       }
 
       setProgressMessage(`스토리보드 및 메타포 생성 중...`);
-      const scriptScenes = await generateScript(targetTopic, refImgs.length > 0, sourceText);
+
+      // 긴 대본(3000자 초과) 감지 시 청크 분할 처리
+      const inputLength = sourceText?.length || 0;
+      const CHUNK_THRESHOLD = 3000; // 3000자 초과 시 청크 분할
+
+      let scriptScenes: ScriptScene[];
+      if (inputLength > CHUNK_THRESHOLD) {
+        // 긴 대본: 청크 분할 처리 (10,000자 이상 대응)
+        console.log(`[App] 긴 대본 감지: ${inputLength.toLocaleString()}자 → 청크 분할 처리`);
+        setProgressMessage(`긴 대본(${inputLength.toLocaleString()}자) 청크 분할 처리 중...`);
+        scriptScenes = await generateScriptChunked(
+          targetTopic,
+          hasRefImages,
+          sourceText!,
+          2500, // 청크당 2500자
+          setProgressMessage // 진행 상황 콜백
+        );
+      } else {
+        // 일반 대본: 기존 방식
+        scriptScenes = await generateScript(targetTopic, hasRefImages, sourceText);
+      }
       if (isAbortedRef.current) return;
       
       const initialAssets = scriptScenes.map(scene => ({
@@ -166,31 +196,71 @@ const App: React.FC = () => {
       setStep(GenerationStep.ASSETS);
 
       const runAudio = async () => {
+          const TTS_DELAY = 1500; // ElevenLabs API Rate Limit 대응: 1.5초 딜레이
+          const MAX_TTS_RETRIES = 2; // 최대 재시도 횟수
+
           for (let i = 0; i < initialAssets.length; i++) {
               if (isAbortedRef.current) break;
-              try {
-                  // ElevenLabs에서 오디오 + 자막 타임스탬프 동시 획득
-                  const elResult = await generateAudioWithElevenLabs(
-                    assetsRef.current[i].narration
-                  );
+
+              setProgressMessage(`씬 ${i + 1}/${initialAssets.length} 음성 생성 중...`);
+              let success = false;
+
+              // 재시도 로직
+              for (let attempt = 0; attempt <= MAX_TTS_RETRIES && !success; attempt++) {
                   if (isAbortedRef.current) break;
 
-                  if (elResult.audioData) {
-                    // ElevenLabs 성공: 오디오 + 자막 + 길이 데이터 저장
-                    updateAssetAt(i, {
-                      audioData: elResult.audioData,
-                      subtitleData: elResult.subtitleData,
-                      audioDuration: elResult.estimatedDuration
-                    });
-                    // TTS 비용 추가
-                    const charCount = assetsRef.current[i].narration.length;
-                    addCost('tts', charCount * PRICING.TTS.perCharacter, charCount);
-                  } else {
-                    // ElevenLabs 실패 시 Gemini 폴백 (자막 없음)
-                    const fallbackAudio = await generateAudioForScene(assetsRef.current[i].narration);
-                    updateAssetAt(i, { audioData: fallbackAudio });
+                  try {
+                      if (attempt > 0) {
+                          console.log(`[TTS] 씬 ${i + 1} 재시도 중... (${attempt}/${MAX_TTS_RETRIES})`);
+                          await wait(3000); // 재시도 시 3초 대기
+                      }
+
+                      // ElevenLabs에서 오디오 + 자막 타임스탬프 동시 획득
+                      const elResult = await generateAudioWithElevenLabs(
+                        assetsRef.current[i].narration
+                      );
+                      if (isAbortedRef.current) break;
+
+                      if (elResult.audioData) {
+                        // ElevenLabs 성공: 오디오 + 자막 + 길이 데이터 저장
+                        updateAssetAt(i, {
+                          audioData: elResult.audioData,
+                          subtitleData: elResult.subtitleData,
+                          audioDuration: elResult.estimatedDuration
+                        });
+                        // TTS 비용 추가
+                        const charCount = assetsRef.current[i].narration.length;
+                        addCost('tts', charCount * PRICING.TTS.perCharacter, charCount);
+                        success = true;
+                        console.log(`[TTS] 씬 ${i + 1} 음성 생성 완료`);
+                      } else {
+                        throw new Error('ElevenLabs 응답 없음');
+                      }
+                  } catch (e: any) {
+                      console.error(`[TTS] 씬 ${i + 1} 실패 (시도 ${attempt + 1}):`, e.message);
+
+                      // Rate Limit 에러인 경우 더 긴 대기
+                      if (e.message?.includes('429') || e.message?.includes('rate')) {
+                          await wait(5000); // 5초 대기 후 재시도
+                      }
                   }
-              } catch (e) { console.error(e); }
+              }
+
+              // 모든 재시도 실패 시 Gemini 폴백
+              if (!success && !isAbortedRef.current) {
+                  try {
+                      console.log(`[TTS] 씬 ${i + 1} Gemini 폴백 시도...`);
+                      const fallbackAudio = await generateAudioForScene(assetsRef.current[i].narration);
+                      updateAssetAt(i, { audioData: fallbackAudio });
+                  } catch (fallbackError) {
+                      console.error(`[TTS] 씬 ${i + 1} Gemini 폴백도 실패:`, fallbackError);
+                  }
+              }
+
+              // 다음 씬 전에 딜레이 (Rate Limit 방지)
+              if (i < initialAssets.length - 1 && !isAbortedRef.current) {
+                  await wait(TTS_DELAY);
+              }
           }
       };
 
@@ -233,7 +303,7 @@ const App: React.FC = () => {
                       console.error(`씬 ${i + 1} 이미지 생성 실패 (시도 ${attempt + 1}/${MAX_RETRIES + 1}):`, e.message);
                       
                       // API 키 오류는 재시도하지 않음
-                      if (e.message?.includes("API key not valid") || e.status === 400) {
+                      if (e.message?.includes("API key not valid") || e.message?.includes("유효하지 않습니다") || e.status === 401) {
                           setNeedsKey(true);
                           break;
                       }
@@ -252,9 +322,9 @@ const App: React.FC = () => {
 
       // 앞 N개 씬을 애니메이션으로 변환하는 함수
       const runAnimations = async () => {
-        const falApiKey = getFalApiKey();
-        if (!falApiKey) {
-          console.log('[Animation] FAL API 키 없음, 애니메이션 변환 건너뜀');
+        const higgsfieldApiKey = getHiggsfieldApiKey();
+        if (!higgsfieldApiKey) {
+          console.log('[Animation] Higgsfield API 키없음, 애니메이션 변환 건너뜀');
           return;
         }
 
@@ -276,10 +346,10 @@ const App: React.FC = () => {
             // 시각적 프롬프트에서 움직임 힌트 추출
             const motionPrompt = `Gentle subtle motion: ${assetsRef.current[i].visualPrompt.slice(0, 200)}`;
 
-            const videoUrl = await generateVideoFromImage(
+            const videoUrl = await generateHiggsfieldVideo(
               assetsRef.current[i].imageData!,
               motionPrompt,
-              falApiKey
+              higgsfieldApiKey
             );
 
             if (videoUrl && !isAbortedRef.current) {
@@ -334,6 +404,109 @@ const App: React.FC = () => {
     }
   }, [checkApiKeyStatus, refreshProjects]);
 
+  // 이미지 재생성 핸들러 (useCallback으로 메모이제이션)
+  const handleRegenerateImage = useCallback(async (idx: number) => {
+    if (isProcessingRef.current) return;
+
+    const MAX_RETRIES = 2;
+    updateAssetAt(idx, { status: 'generating' });
+    setProgressMessage(`씬 ${idx + 1} 이미지 재생성 중...`);
+
+    let success = false;
+
+    for (let attempt = 0; attempt <= MAX_RETRIES && !success; attempt++) {
+      if (isAbortedRef.current) break;
+
+      try {
+        if (attempt > 0) {
+          setProgressMessage(`씬 ${idx + 1} 이미지 재생성 재시도 중... (${attempt}/${MAX_RETRIES})`);
+          await wait(2000);
+        }
+
+        const img = await generateImage(assetsRef.current[idx], currentReferenceImages);
+
+        if (img && !isAbortedRef.current) {
+          updateAssetAt(idx, { imageData: img, status: 'completed' });
+          // 이미지 비용 추가
+          const imageModel = getSelectedImageModel();
+          const imagePrice = PRICING.IMAGE[imageModel as keyof typeof PRICING.IMAGE] || 0.01;
+          addCost('image', imagePrice, 1);
+          setProgressMessage(`씬 ${idx + 1} 이미지 재생성 완료! (+${formatKRW(imagePrice)})`);
+          success = true;
+        } else if (!img) {
+          throw new Error('이미지 데이터가 비어있습니다');
+        }
+      } catch (e: any) {
+        console.error(`씬 ${idx + 1} 재생성 실패 (시도 ${attempt + 1}/${MAX_RETRIES + 1}):`, e.message);
+
+        if (e.message?.includes("API key not valid") || e.message?.includes("유효하지 않습니다") || e.status === 401) {
+          setNeedsKey(true);
+          break;
+        }
+      }
+    }
+
+    if (!success && !isAbortedRef.current) {
+      updateAssetAt(idx, { status: 'error' });
+      setProgressMessage(`씬 ${idx + 1} 이미지 생성 실패. 다시 시도해주세요.`);
+    }
+  }, [currentReferenceImages]);
+
+  // 애니메이션 생성 핸들러 (useCallback으로 메모이제이션)
+  const handleGenerateAnimation = useCallback(async (idx: number) => {
+    const higgsfieldKey = getHiggsfieldApiKey();
+    if (!higgsfieldKey) {
+      alert('Higgsfield API 키를 먼저 등록해주세요.\n설정 패널에서 Higgsfield API 키를 입력하세요');
+      return;
+    }
+    if (animatingIndices.has(idx)) return; // 이 씬은 이미 변환 중
+    if (!assetsRef.current[idx]?.imageData) {
+      alert('이미지가 먼저 생성되어야 합니다.');
+      return;
+    }
+
+    try {
+      // Set에 현재 인덱스 추가
+      setAnimatingIndices(prev => new Set(prev).add(idx));
+      setProgressMessage(`씬 ${idx + 1} 움직임 분석 중...`);
+
+      // AI가 대본과 이미지를 분석해서 움직임 프롬프트 생성
+      const motionPrompt = await generateMotionPrompt(
+        assetsRef.current[idx].narration,
+        assetsRef.current[idx].visualPrompt
+      );
+
+      setProgressMessage(`씬 ${idx + 1} 영상 변환 중...`);
+      const videoUrl = await generateHiggsfieldVideo(
+        assetsRef.current[idx].imageData!,
+        motionPrompt,
+        higgsfieldKey
+      );
+
+      if (videoUrl) {
+        updateAssetAt(idx, {
+          videoData: videoUrl,
+          videoDuration: CONFIG.ANIMATION.VIDEO_DURATION
+        });
+        // 영상 비용 추가
+        addCost('video', PRICING.VIDEO.perVideo, 1);
+        setProgressMessage(`씬 ${idx + 1} 영상 변환 완료! (+${formatKRW(PRICING.VIDEO.perVideo)})`);
+      } else {
+        setProgressMessage(`씬 ${idx + 1} 영상 변환 실패`);
+      }
+    } catch (e: any) {
+      console.error('영상 변환 실패:', e);
+      setProgressMessage(`씬 ${idx + 1} 오류: ${e.message}`);
+    } finally {
+      // Set에서 현재 인덱스 제거
+      setAnimatingIndices(prev => {
+        const next = new Set(prev);
+        next.delete(idx);
+        return next;
+      });
+    }
+  }, [animatingIndices]);
+
   const triggerVideoExport = async (enableSubtitles: boolean = true) => {
     if (isVideoGenerating) return;
     try {
@@ -361,9 +534,9 @@ const App: React.FC = () => {
   };
 
   // 프로젝트 삭제 핸들러
-  const handleDeleteProject = (id: string) => {
-    deleteProject(id);
-    refreshProjects();
+  const handleDeleteProject = async (id: string) => {
+    await deleteProject(id);
+    await refreshProjects();
   };
 
   // 프로젝트 불러오기 핸들러
@@ -420,7 +593,7 @@ const App: React.FC = () => {
 
       {needsKey && (
         <div className="bg-amber-500/10 border-b border-amber-500/20 py-2 px-4 flex items-center justify-center gap-4 animate-in fade-in slide-in-from-top-4">
-          <span className="text-amber-400 text-xs font-bold">Gemini 3 Pro 엔진을 위해 API 키 설정이 필요합니다.</span>
+          <span className="text-amber-400 text-xs font-bold">Higgsfield AI 이미지 엔진 API 키 설정이 필요합니다.</span>
           <button onClick={handleOpenKeySelector} className="px-3 py-1 bg-amber-500 text-slate-950 text-[10px] font-black rounded-lg hover:bg-amber-400 transition-colors uppercase">API 키 설정</button>
         </div>
       )}
@@ -455,110 +628,13 @@ const App: React.FC = () => {
           </div>
         )}
 
-        <ResultTable 
-            data={generatedData} 
-            onRegenerateImage={async (idx) => {
-              if (isProcessingRef.current) return;
-              
-              const MAX_RETRIES = 2;
-              updateAssetAt(idx, { status: 'generating' });
-              setProgressMessage(`씬 ${idx + 1} 이미지 재생성 중...`);
-              
-              let success = false;
-              
-              for (let attempt = 0; attempt <= MAX_RETRIES && !success; attempt++) {
-                if (isAbortedRef.current) break;
-                
-                try {
-                  if (attempt > 0) {
-                    setProgressMessage(`씬 ${idx + 1} 이미지 재생성 재시도 중... (${attempt}/${MAX_RETRIES})`);
-                    await wait(2000);
-                  }
-                  
-                  const img = await generateImage(assetsRef.current[idx], currentReferenceImages);
-                  
-                  if (img && !isAbortedRef.current) {
-                    updateAssetAt(idx, { imageData: img, status: 'completed' });
-                    // 이미지 비용 추가
-                    const imageModel = getSelectedImageModel();
-                    const imagePrice = PRICING.IMAGE[imageModel as keyof typeof PRICING.IMAGE] || 0.01;
-                    addCost('image', imagePrice, 1);
-                    setProgressMessage(`씬 ${idx + 1} 이미지 재생성 완료! (+${formatKRW(imagePrice)})`);
-                    success = true;
-                  } else if (!img) {
-                    throw new Error('이미지 데이터가 비어있습니다');
-                  }
-                } catch (e: any) {
-                  console.error(`씬 ${idx + 1} 재생성 실패 (시도 ${attempt + 1}/${MAX_RETRIES + 1}):`, e.message);
-                  
-                  if (e.message?.includes("API key not valid") || e.status === 400) {
-                    setNeedsKey(true);
-                    break;
-                  }
-                }
-              }
-              
-              if (!success && !isAbortedRef.current) {
-                updateAssetAt(idx, { status: 'error' });
-                setProgressMessage(`씬 ${idx + 1} 이미지 생성 실패. 다시 시도해주세요.`);
-              }
-            }}
+        <ResultTable
+            data={generatedData}
+            onRegenerateImage={handleRegenerateImage}
             onExportVideo={triggerVideoExport}
             isExporting={isVideoGenerating}
             animatingIndices={animatingIndices}
-            onGenerateAnimation={async (idx) => {
-              const falKey = getFalApiKey();
-              if (!falKey) {
-                alert('FAL API 키를 먼저 등록해주세요.\n설정 패널에서 "FAL.ai 애니메이션 엔진"을 열어 키를 입력하세요.');
-                return;
-              }
-              if (animatingIndices.has(idx)) return; // 이 씬은 이미 변환 중
-              if (!assetsRef.current[idx]?.imageData) {
-                alert('이미지가 먼저 생성되어야 합니다.');
-                return;
-              }
-
-              try {
-                // Set에 현재 인덱스 추가
-                setAnimatingIndices(prev => new Set(prev).add(idx));
-                setProgressMessage(`씬 ${idx + 1} 움직임 분석 중... (${animatingIndices.size + 1}개 진행중)`);
-
-                // AI가 대본과 이미지를 분석해서 움직임 프롬프트 생성
-                const motionPrompt = await generateMotionPrompt(
-                  assetsRef.current[idx].narration,
-                  assetsRef.current[idx].visualPrompt
-                );
-
-                setProgressMessage(`씬 ${idx + 1} 영상 변환 중...`);
-                const videoUrl = await generateVideoFromImage(
-                  assetsRef.current[idx].imageData!,
-                  motionPrompt,
-                  falKey
-                );
-
-                if (videoUrl) {
-                  updateAssetAt(idx, {
-                    videoData: videoUrl,
-                    videoDuration: CONFIG.ANIMATION.VIDEO_DURATION
-                  });
-                  // 영상 비용 추가
-                  addCost('video', PRICING.VIDEO.perVideo, 1);
-                  setProgressMessage(`씬 ${idx + 1} 영상 변환 완료! (+${formatKRW(PRICING.VIDEO.perVideo)})`);
-                } else {
-                  setProgressMessage(`씬 ${idx + 1} 영상 변환 실패`);
-                }
-              } catch (e: any) {
-                console.error('영상 변환 실패:', e);
-                setProgressMessage(`씬 ${idx + 1} 오류: ${e.message}`);
-              } finally {
-                // Set에서 현재 인덱스 제거
-                setAnimatingIndices(prev => {
-                  const next = new Set(prev);
-                  next.delete(idx);
-                  return next;
-                });
-              }
-            }}
+            onGenerateAnimation={handleGenerateAnimation}
         />
       </main>
       )}

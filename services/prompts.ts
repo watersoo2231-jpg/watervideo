@@ -52,7 +52,7 @@ export const SYSTEM_INSTRUCTIONS = {
 - 같은 개념은 같은 모습으로 그려라
 `,
 
-  REFERENCE_MATCH: `참조 이미지의 화풍을 따르되 졸라맨 규칙을 적용하라.`
+  REFERENCE_MATCH: `참조 이미지의 화풍을 따르되 WATER 규칙을 적용하라.`
 };
 
 /**

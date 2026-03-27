@@ -434,9 +434,9 @@ const InputSection: React.FC<InputSectionProps> = ({ onGenerate, step }) => {
     <div className="w-full max-w-4xl mx-auto my-8 px-4">
       <div className="text-center mb-10">
         <h1 className="text-4xl md:text-5xl font-black tracking-tight mb-2 text-white">
-          TubeGen <span className="text-brand-500">Studio</span>
+          WATER <span className="text-brand-500">Studio</span>
         </h1>
-        <p className="text-slate-400 text-sm font-medium uppercase tracking-widest">졸라맨 V10.0 Concept-Based Engine</p>
+        <p className="text-slate-400 text-sm font-medium uppercase tracking-widest">WATER V10.0 Concept-Based Engine</p>
       </div>
 
       <div className="mb-4 flex flex-col gap-4">

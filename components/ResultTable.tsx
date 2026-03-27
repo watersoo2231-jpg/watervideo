@@ -240,7 +240,7 @@ const ResultTable: React.FC<ResultTableProps> = ({ data, onRegenerateImage, onEx
         <div className="flex items-center gap-4">
           <div className="w-1 h-10 bg-brand-500 rounded-full"></div>
           <div>
-            <h2 className="text-xl font-black text-white tracking-tight">졸라맨 V10.0 마스터 스토리보드</h2>
+            <h2 className="text-xl font-black text-white tracking-tight">WATER V10.0 마스터 스토리보드</h2>
             <p className="text-slate-500 text-[9px] font-bold uppercase tracking-widest">Ultra-Detail Identity Sync Active</p>
           </div>
         </div>
